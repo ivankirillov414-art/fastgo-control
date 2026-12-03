@@ -87,3 +87,53 @@ for (const [read,status] of [['get',403],['catalog',400]]) {
     assert.deepEqual(writes,[id]);
   });
 }
+
+test('an upgraded outbox reconciles only the original actor’s receipt for the exact failed create', async t => {
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(),'fastgo-upgrade-'));
+  const file = require('node:path').join(dir,'fixture.sqlite');
+  let store = new Store(file);
+  t.after(() => {store.close(); fs.rmSync(dir,{recursive:true,force:true});});
+  const actor = 'fixture-owner';
+  const auth = 'Войдите в FastGo снова';
+  function seed(owner,message,status='failed',sent=true) {
+    const id = randomUUID();
+    store.localWrite(owner,'create',{request_id:id,kind:'repair',first_name:'Тест',last_name:'Тест',brand:'Fixture',model:'Fixture',phone:'+70000000000'});
+    const op = store.pending(owner).find(row=>row.request_id===id);
+    if(sent)store.saveSent(op.seq,op.params);
+    store.mark(op.seq,status,{error:JSON.stringify({message})});
+    return id;
+  }
+  const record={id:randomUUID(),kind:'repair',revision:1,diagnostics_notes:'base'};
+  store.remember(actor,'repair',record);
+  store.localWrite(actor,'update',{request_id:randomUUID(),kind:'repair',id:record.id,revision:1,diagnostics_notes:'offline'});
+  await new Synchronizer(store,async action=>{
+    assert.equal(action,'get');
+    return {record:{...record,revision:2,diagnostics_notes:'server'}};
+  }).run(actor);
+  assert.equal(store.conflicts(actor)[0].status,'conflict');
+  const accepted=seed(actor,auth), absent=seed(actor,auth), wrongAction=seed(actor,auth), wrongResult=seed(actor,auth);
+  seed(actor,auth,'failed',false);
+  seed(actor,'Ошибка валидации');
+  seed('other',auth);
+  store.localWrite(actor,'update',{id:accepted,kind:'repair',revision:1,request_id:randomUUID(),diagnostics_notes:'fixture'});
+  const unsent=store.pending(actor).at(-1);
+  store.mark(unsent.seq,'failed',{error:JSON.stringify({message:auth})});
+  const snapshot=()=>store.db.prepare('SELECT * FROM outbox ORDER BY seq').all();
+  const before=snapshot();
+  store.close();
+  store=new Store(file);
+  const reads=[];
+  const sync=new Synchronizer(store,async(action,{request_id},owner)=>{
+    assert.equal(action,'operation_status');
+    assert.equal(owner,actor);
+    reads.push(request_id);
+    if(request_id===absent)return {status:'not_found'};
+    return {status:'committed',action:request_id===wrongAction?'payment':'create',result:{id:request_id===wrongResult?accepted:request_id}};
+  });
+  await sync.reconcileLegacyCreates(actor);
+  assert.deepEqual(reads,[accepted,absent,wrongAction,wrongResult]);
+  assert.deepEqual(snapshot(),before.map(row=>row.request_id===accepted?Object.assign(row,{status:'done',error:null}):row));
+  reads.length=0;
+  await sync.reconcileLegacyCreates(actor);
+  assert.deepEqual(reads,[absent,wrongAction,wrongResult]);
+});

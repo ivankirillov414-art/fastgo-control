@@ -3,6 +3,22 @@ const transient=e=>!e.status||e.status>=500||[408,429].includes(e.status);
 function conflictFields(op,remote){if(!['update','contact'].includes(op.action))return [];const fields=Object.keys(op.patch).filter(k=>!['approve','approval_note'].includes(k)&&stable(op.base?.[k])!==stable(remote[k])&&stable(op.patch[k])!==stable(remote[k]));if(op.params?.step_flow===true)for(const k of ['master_comment','waiting_part','waiting_due'])if(Object.hasOwn(op.params,k)&&String(op.base?.step_state?.[k]??'')!==String(remote.step_state?.[k]??'')&&String(op.params[k]??'')!==String(remote.step_state?.[k]??''))fields.push('step_state.'+k);return fields;}
 class Synchronizer{
  constructor(store,remote,changed=()=>{}){this.store=store;this.remote=remote;this.changed=changed;this.busy=false;this.online=false;this.lastError='';}
+ async reconcileLegacyCreates(actor){
+  if(!actor)return;
+  // Only create has an immutable target equal to the original request ID.
+  // A negative lookup cannot distinguish an unsent request from a missing receipt.
+  const legacyError=JSON.stringify({message:'Войдите в FastGo снова'});
+  const rows=this.store.db.prepare("SELECT seq,request_id,sent FROM outbox WHERE actor=? AND action='create' AND status='failed' AND error=? AND record_id=request_id AND sent=params ORDER BY seq").all(actor,legacyError);
+  for(const row of rows){
+   const payload=JSON.parse(row.sent);
+   if(payload?.request_id!==row.request_id||payload.desktop_id!==row.request_id)continue;
+   const receipt=await this.remote('operation_status',{request_id:row.request_id},actor);
+   if(receipt?.status!=='committed'||receipt.action!=='create'||receipt.result?.id!==row.request_id)continue;
+   // A concurrent resolution wins. Preserve the payload and all unrelated rows.
+   const change=this.store.db.prepare("UPDATE outbox SET status='done',error=NULL WHERE seq=? AND actor=? AND action='create' AND request_id=? AND record_id=request_id AND status='failed' AND error=? AND sent=? AND params=sent").run(row.seq,actor,row.request_id,legacyError,row.sent);
+   if(change.changes)this.changed({dataChanged:true});
+  }
+ }
  async run(actor){if(this.busy||!actor)return;this.busy=true;try{
   for(const op of this.store.pending(actor)){
    if(['conflict','failed'].includes(op.status)||this.store.pending(actor).some(x=>x.seq<op.seq&&x.record_id===op.record_id))continue;
