@@ -1,11 +1,13 @@
 // Installer and helper launches can outlive their console pipes.
 if(typeof process!=='undefined')for(const stream of [process.stdout,process.stderr])stream?.on('error',error=>{if(error.code!=='EPIPE')throw error;});
 const {app,BrowserWindow,Menu,Tray,nativeImage,ipcMain,protocol,net,shell,safeStorage,session}=require('electron');
+// Chromium HTTP cache is separate from CacheStorage photos and account/database data.
+app.commandLine?.appendSwitch('disk-cache-size',String(32*1024*1024));
 const fs=require('node:fs'),path=require('node:path'),{randomUUID}=require('node:crypto');
 const {Store,writes,stable}=require('./store.cjs'),{Synchronizer,transient}=require('./sync.cjs');
 const {Updates}=require('./updates.cjs');
 const {createWarehouseRuntime}=require('./warehouse-runtime.cjs');
-let warehouseRuntime,backupReplica,warehouseUpdater;
+let warehouseRuntime,backupReplica,backupScheduler,warehouseUpdater;
 let terminalProvisioner;
 async function setupTerminal(terminal,serial){if(!actor)return '';if(!terminalProvisioner)terminalProvisioner=require('./warehouse-native/terminal-provision.cjs').createTerminalProvisioner({terminal,dir:app.getPath('userData'),safeStorage,account:warehouseStation,request:p=>cloud('/functions/v1/fastgo-terminal-setup',p)});return terminalProvisioner(serial);}
 const {importLegacyStation}=require('./warehouse-station.cjs');
@@ -35,11 +37,26 @@ const credentialFile=()=>path.join(app.getPath('userData'),'credentials.bin');
 function notify({dataChanged=false}={}){if(win&&!win.isDestroyed())win.webContents.send('fg-changed',{dataChanged});}
 function persistSession(s){credentials=s;actor=s?.user_id||'';if(!s){try{fs.unlinkSync(credentialFile());}catch{}return;}if(!safeStorage.isEncryptionAvailable())throw Error('Windows не предоставил защищённое хранилище входа');fs.writeFileSync(credentialFile(),safeStorage.encryptString(JSON.stringify(s)));}
 async function validToken(){if(!credentials?.access_token)throw Object.assign(Error('Войдите в FastGo'),{status:401});if(credentials.expires_at*1000<Date.now()+45000&&credentials.refresh_token){
- if(!refreshing)refreshing=net.fetch(BASE+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:credentials.refresh_token}),signal:AbortSignal.timeout(15000)}).then(async r=>{const j=await r.json();if(!r.ok)throw Object.assign(Error('Войдите в FastGo снова'),{status:r.status});persistSession({access_token:j.access_token,refresh_token:j.refresh_token,user_id:j.user.id,expires_at:Math.floor(Date.now()/1000)+j.expires_in});}).finally(()=>refreshing=null);
+ const original=credentials;
+ if(!refreshing)refreshing=net.fetch(BASE+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:original.refresh_token}),signal:AbortSignal.timeout(15000)}).then(async r=>{
+  if(r.status===402)throw quotaError(true);
+  if(!r.ok){
+   if([400,401,403].includes(r.status))throw Object.assign(Error('Войдите в FastGo снова под той же учётной записью'),{status:401});
+   throw Object.assign(Error('Сервер входа временно недоступен. Повторите попытку позже.'),{status:r.status});
+  }
+  const j=await r.json();
+  if(credentials!==original||j.user?.id!==original.user_id)throw Object.assign(Error('Сессия изменилась. Повторите попытку.'),{status:401});
+  persistSession({access_token:j.access_token,refresh_token:j.refresh_token,user_id:j.user.id,expires_at:Math.floor(Date.now()/1000)+j.expires_in});
+ }).finally(()=>refreshing=null);
  await refreshing;
  }return credentials.access_token;}
-async function cloud(pathname,body){if(!net.isOnline()||!pathname.endsWith('fastgo-warehouse')&&Date.now()<nextProbe)throw Error('Нет связи. Работаем с локальной базой');try{const token=pathname.startsWith('/functions/')?await validToken():credentials?.access_token;const r=await net.fetch(BASE+pathname,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(25000)});const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||j.message||j.error_description||'Ошибка сервера'),{status:r.status});online=true;return j;}catch(e){if(transient(e)){online=false;nextProbe=Date.now()+15000;}throw e;}}
-const remote=async(action,params,expectedActor=actor)=>{if(actor!==expectedActor)throw Object.assign(Error('Учётная запись изменилась. Синхронизация остановлена.'),{status:401});const j=await cloud('/functions/v1/fastgo-workshop-api',{action,params});if(!j.data)throw Error('Сервер не подтвердил ответ');return j.data;};
+let quotaUntil=0;
+function quotaError(observed=false){
+ if(observed)quotaUntil=Date.now()+5*60*1000;
+ return Object.assign(Error('Облачный сервис временно ограничен. Данные сохранены на компьютере.'),{status:402});
+}
+async function cloud(pathname,body,expectedActor){if(Date.now()<quotaUntil)throw quotaError();if(!net.isOnline()||!pathname.startsWith('/auth/')&&!pathname.endsWith('fastgo-warehouse')&&Date.now()<nextProbe)throw Error('Нет связи. Работаем с локальной базой');try{const token=pathname.startsWith('/functions/')?await validToken():credentials?.access_token;if(expectedActor!==undefined&&(actor!==expectedActor||token!==credentials?.access_token))throw Object.assign(Error('Учётная запись изменилась'),{status:401});const r=await net.fetch(BASE+pathname,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(25000)});if(r.status===402)throw quotaError(true);const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||j.message||j.error_description||'Ошибка сервера'),{status:r.status});if(pathname==='/auth/v1/token?grant_type=password')nextProbe=0;online=true;return j;}catch(e){if(transient(e)){online=false;nextProbe=Date.now()+15000;}throw e;}}
+const remote=async(action,params,expectedActor=actor)=>{if(actor!==expectedActor)throw Object.assign(Error('Учётная запись изменилась. Синхронизация остановлена.'),{status:401});const j=await cloud('/functions/v1/fastgo-workshop-api',{action,params},expectedActor);if(actor!==expectedActor)throw Object.assign(Error('Учётная запись изменилась'),{status:401});if(!j.data)throw Error('Сервер не подтвердил ответ');return j.data;};
 const remotePrint=async(action,params={})=>(await cloud('/functions/v1/fastgo-print-api',{action,params})).data;
 function wrapError(error){return {__desktopError:true,message:error.message,status:error.status||0};}
 function handle(channel,fn){ipcMain.handle(channel,async(event,...args)=>{try{if(!String(event.senderFrame?.url||'').startsWith('fastgo://app/'))throw Error('Недоверенное окно');if(updateInstalling&&channel!=='fg-state')throw Error('FastGo обновляется. Приложение сейчас откроется снова.');const tracked=!['fg-state','fg-update-check','fg-update-now'].includes(channel);if(tracked)activeRequests++;try{return await fn(event,...args);}finally{if(tracked)activeRequests--;}}catch(e){return wrapError(e);}});}
@@ -121,7 +138,7 @@ async function pollPrint(){if(updateInstalling||updateDraining||remoteBusy||prin
  }catch(e){lastError=e.message;if(job&&!['dispatched','submitted'].includes(store.printExists(actor,job.id)?.state))await remotePrint('fail',{station_id:store.setting('station_id'),request_id:store.setting('claim_token'),job_id:job.id,error:e.message}).catch(()=>{});}
  finally{remoteBusy=false;notify();}
 }
-async function backupTick(){if(!actor||!backupReplica||updateInstalling||updateDraining)return;try{store.backup();const me=store.cache(actor,'me');if(me)await backupReplica.tick({actor,owner:['owner','developer'].includes(me.role)});}catch(error){backupReplica.state={...backupReplica.state,status:'error',error:error.message};}}
+async function backupTick(){return backupScheduler?.tick();}
 async function reportDevice(){if(!actor||updateInstalling||updateDraining)return;const station=savedStation();if(!station)return;try{await cloud('/functions/v1/fastgo-warehouse',{action:'device_status',device_id:station.id,device_token:station.token,app:'desktop',version:app.getVersion(),host:require('node:os').hostname(),background:win?.isVisible?.()===false,update_status:updates?.state.status||'development',latest_version:updates?.state.version||app.getVersion(),blocking_reason:updates?.state.waitReason||'',pending_writes:store.stats(actor).pending});}catch{}}
 app.whenReady().then(()=>{
  store=new Store(path.join(app.getPath('userData'),'FastGo.sqlite'));if(!store.setting('station_id'))store.setting('station_id',randomUUID());store.setting('claim_token',randomUUID());
@@ -138,10 +155,11 @@ app.whenReady().then(()=>{
  handle('fg-request',request);
  handle('fg-diagnostics',()=>{if(!actor)throw Error('Войдите в FastGo');const member=store.cache(actor,'me');if(!['owner','developer'].includes(member?.role))throw Error('Доступно только владельцу');return store.diagnostics(actor);});
  handle('fg-home-data',()=>{if(!actor)throw Error('Войдите в FastGo');const member=store.cache(actor,'me');if(store.cache(actor,'request_access')?.active===false||!['developer','owner','admin','receiver','manager','mechanic'].includes(member?.role))throw Error('Нет доступа к мастерской');return store.homeData(actor);});
- handle('fg-state',()=>({warehouseUpdate:warehouseUpdater?.state,recovery:backupReplica?.state,version:app.getVersion(),host:require('node:os').hostname(),background:win?.isVisible?.()===false,update:updates?.state||{status:'development'},online:net.isOnline()&&online,warming,initialSync:!!(warming&&actor&&!store.cache(actor,'sync_checkpoint')),lastError:lastError||sync.lastError,printer:store.setting('printer'),remotePrint:!!store.setting('remote_print'),...(actor?store.stats(actor):{pending:0,conflicts:0,records:0})}));
+ handle('fg-state',()=>({warehouseUpdate:warehouseUpdater?.state,recovery:{...backupReplica?.state,local_sqlite:store.dailyState},version:app.getVersion(),host:require('node:os').hostname(),background:win?.isVisible?.()===false,update:updates?.state||{status:'development'},online:net.isOnline()&&online,warming,initialSync:!!(warming&&actor&&!store.cache(actor,'sync_checkpoint')),lastError:lastError||sync.lastError,printer:store.setting('printer'),remotePrint:!!store.setting('remote_print'),...(actor?store.stats(actor):{pending:0,conflicts:0,records:0})}));
  handle('fg-backups-check',async()=>{if(!actor)throw Error('Войдите в FastGo');await backupTick();return backupReplica.state;});
  handle('fg-update-check',async()=>{await updates?.check();return updates?.state;});
  handle('fg-update-now',()=>{if(!updates)throw Error('Обновления доступны в установленной версии FastGo');setTimeout(()=>updates.now(),0);return true;});
+ handle('fg-reconcile-repairs',async()=>{nextProbe=0;await sync.reconcileLegacyCreates(actor);});
  handle('fg-sync',async()=>{nextProbe=0;await sync.run(actor);await warm({force:true});return true;});
  handle('fg-printers',()=>win.webContents.getPrintersAsync());
  handle('fg-configure',async(_e,p)=>{const printers=await win.webContents.getPrintersAsync();if(!printers.some(x=>x.name===p.printer))throw Error('Выберите установленный принтер');store.setting('printer',p.printer);if(p.remotePrint){await remotePrint('activate',{station_id:store.setting('station_id')});store.setting('remote_print',true);}else if(store.setting('remote_print')){await remotePrint('deactivate');store.setting('remote_print',false);}notify();return true;});
@@ -162,10 +180,11 @@ app.whenReady().then(()=>{
  win.loadURL('fastgo://app/workshop.html#home');
  void authorizeWarehouse();setInterval(()=>void authorizeWarehouse(),30000);
  backupReplica=new (require('./warehouse-native/backup-replica.cjs').BackupReplica)({dir:path.join(app.getPath('userData'),'recovery'),secure:{encrypt:s=>{if(!safeStorage.isEncryptionAvailable())throw Error('Windows не предоставил защищённое хранилище');return safeStorage.encryptString(s);},decrypt:b=>safeStorage.decryptString(b)},call:async(action,p)=>(await cloud('/functions/v1/fastgo-backups',{action,...p})).data,fetcher:net.fetch.bind(net),allowedOrigins:[BASE],app:'desktop',host:require('node:os').hostname()});
+ backupScheduler=new (require('./warehouse-native/backup-scheduler.cjs').BackupScheduler)({update:()=>updates,closed:()=>!store||!win||win.isDestroyed(),blocked:()=>updateInstalling||updateDraining||warehouseUpdater?.state.status==='installing',interrupt:()=>{backupReplica.pause();store.pauseDailyBackup();},copy:async()=>{await store.backupDaily();if(updateInstalling||updateDraining)return;try{await store.backupAutomatic();}catch(error){store.dailyStatus({status:'error',error:error.message});}if(!actor||updateInstalling||updateDraining)return;const me=store.cache(actor,'me');if(me)await backupReplica.tick({actor,owner:['owner','developer'].includes(me.role)});notify();},error:error=>{store.dailyStatus({status:'error',error:error.message});notify();}});
  setTimeout(()=>void backupTick(),30000);setInterval(()=>void backupTick(),60000);
  setInterval(()=>void reportDevice(),60000);
  if(app.isPackaged&&process.platform==='win32'){
-  warehouseUpdater=new (require('./warehouse-updater.cjs').WarehouseUpdater)({dir:path.join(app.getPath('userData'),'warehouse-update'),fetcher:net.fetch.bind(net),canInstall:()=>!updates||!['ready','preparing','installing'].includes(updates.state.status),report:async state=>{const station=savedStation();if(!actor||!station||!state.version)return;await cloud('/functions/v1/fastgo-warehouse',{action:'device_status',device_id:station.id,device_token:station.token,app:'warehouse',version:state.version,host:require('node:os').hostname(),update_status:state.status,latest_version:state.latest_version,error:state.error,blocking_reason:state.blocking_reason,observer:'companion'});}});
+  warehouseUpdater=new (require('./warehouse-updater.cjs').WarehouseUpdater)({dir:path.join(app.getPath('userData'),'warehouse-update'),fetcher:net.fetch.bind(net),canInstall:()=>!backupScheduler?.running&&!backupReplica?.busy&&(!updates||!['ready','preparing','installing'].includes(updates.state.status)),report:async state=>{const station=savedStation();if(!actor||!station||!state.version)return;await cloud('/functions/v1/fastgo-warehouse',{action:'device_status',device_id:station.id,device_token:station.token,app:'warehouse',version:state.version,host:require('node:os').hostname(),update_status:state.status,latest_version:state.latest_version,error:state.error,blocking_reason:state.blocking_reason,observer:'companion'});}});
   setTimeout(()=>void warehouseUpdater.tick(),45000);setInterval(()=>void warehouseUpdater.tick(),300000);
  }
  // Never put printing behind a database upload or its network timeout.
@@ -181,8 +200,9 @@ app.whenReady().then(()=>{
     // Stop starting new polls while existing requests drain. One-second print polling
     // must not starve installation forever, but any claimed print must finish first.
     updateDraining=idle;
+    if(idle&&(backupScheduler?.running||backupReplica?.busy))backupScheduler?.pauseForUpdate();
     // Queued jobs are durable and resume after restart; only active work must drain.
-    const busy=()=>warehouseUpdater?.state.status==='installing'?'Завершаем обновление склада':backupReplica?.busy?'Завершаем резервную копию':warehouseRuntime?.busy()?'Завершите документ склада и передачу сканов':printBusy?'Завершаем печать документа':remoteBusy?'Завершаем запрос к очереди печати':sync.busy||warming?'Завершаем синхронизацию базы':activeRequests?'Завершаем текущий запрос':'';
+    const busy=()=>warehouseUpdater?.state.status==='installing'?'Завершаем обновление склада':backupScheduler?.running||backupReplica?.busy?'Завершаем резервную копию':warehouseRuntime?.busy()?'Завершите документ склада и передачу сканов':printBusy?'Завершаем печать документа':remoteBusy?'Завершаем запрос к очереди печати':sync.busy||warming?'Завершаем синхронизацию базы':activeRequests?'Завершаем текущий запрос':'';
     const waiting=rendererReason||busy();if(waiting)return {allowed:false,reason:waiting};
     // Recheck on the renderer thread and block new input atomically before quitting.
     const locked=await win.webContents.executeJavaScript('window.fastgoLockForUpdate?.('+Boolean(immediate)+') === true');
@@ -198,4 +218,4 @@ app.whenReady().then(()=>{
 });
 app.on('second-instance',(_event,argv=[])=>{if(argv.includes('--background')||!win||win.isDestroyed())return;if(win.isMinimized())win.restore();win.show();win.focus();});
 app.on('window-all-closed',()=>app.quit());
-app.on('before-quit',()=>{warehouseRuntime?.close();try{store?.backup();store?.close();}catch{}});
+app.on('before-quit',()=>{warehouseRuntime?.close();backupReplica?.close();store?.pauseDailyBackup();try{store?.backup();store?.close();}catch{}});
