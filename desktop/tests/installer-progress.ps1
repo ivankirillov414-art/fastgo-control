@@ -33,7 +33,15 @@ public static class FastGoInstallerUI {
 }
 '@
 try {
- $first = Start-Process -FilePath $installer -ArgumentList @('/S','/currentuser',"/D=$installDir") -PassThru
+ # Use the actual prior public installer on a disposable Windows runner.
+ $previous = Join-Path $env:RUNNER_TEMP 'FastGo-Setup-1.0.75-Windows-x64.exe'
+ Invoke-WebRequest 'https://github.com/ivankirillov414-art/fastgo-control/releases/download/fastgo-windows-v1.0.75/FastGo-Setup-1.0.75-Windows-x64.exe' -OutFile $previous
+ $expected = [Convert]::ToHexString([Convert]::FromBase64String('7DUOofKvdp2S4+rMBonKQglZdgeGYb6isA//t77jGO75FusokqObtQq1Dv3AtM0jTWtFIAGXgaugePHbP5tvRw=='))
+ if ((Get-FileHash $previous -Algorithm SHA512).Hash -ne $expected) { throw 'Previous installer identity mismatch' }
+ $proof = Join-Path $env:RUNNER_TEMP ('FastGo-profile-' + [guid]::NewGuid() + '.json')
+ node "$PSScriptRoot/update-profile-fixture.cjs" seed $appData $proof
+ if ($LASTEXITCODE -ne 0) { throw 'Could not create synthetic prior profile' }
+ $first = Start-Process -FilePath $previous -ArgumentList @('/S','/currentuser',"/D=$installDir") -PassThru
  if (!$first.WaitForExit(120000)) { throw 'Initial test installation timed out' }
  if ($first.ExitCode -ne 0) { throw "Initial installer failed: $($first.ExitCode)" }
  $exe = Join-Path $installDir 'FastGo.exe'
@@ -59,6 +67,8 @@ try {
  }
  if (!$restarted) { throw 'FastGo did not restart automatically after installation' }
  if ((Get-Content $marker).Trim() -ne 'Preserve existing application data') { throw 'Existing app data was changed' }
+ node "$PSScriptRoot/update-profile-fixture.cjs" verify $appData $proof
+ if ($LASTEXITCODE -ne 0) { throw 'Upgrade changed the synthetic profile' }
  Write-Output 'PASS: real installer progress, no wizard clicks, automatic relaunch, preserved app data'
 } finally {
  Get-CimInstance Win32_Process -Filter "Name='FastGo.exe'" | Where-Object { $_.ExecutablePath -like "$installDir*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
