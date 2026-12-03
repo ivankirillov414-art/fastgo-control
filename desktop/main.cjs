@@ -35,10 +35,19 @@ const credentialFile=()=>path.join(app.getPath('userData'),'credentials.bin');
 function notify({dataChanged=false}={}){if(win&&!win.isDestroyed())win.webContents.send('fg-changed',{dataChanged});}
 function persistSession(s){credentials=s;actor=s?.user_id||'';if(!s){try{fs.unlinkSync(credentialFile());}catch{}return;}if(!safeStorage.isEncryptionAvailable())throw Error('Windows не предоставил защищённое хранилище входа');fs.writeFileSync(credentialFile(),safeStorage.encryptString(JSON.stringify(s)));}
 async function validToken(){if(!credentials?.access_token)throw Object.assign(Error('Войдите в FastGo'),{status:401});if(credentials.expires_at*1000<Date.now()+45000&&credentials.refresh_token){
- if(!refreshing)refreshing=net.fetch(BASE+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:credentials.refresh_token}),signal:AbortSignal.timeout(15000)}).then(async r=>{const j=await r.json();if(!r.ok)throw Object.assign(Error('Войдите в FastGo снова'),{status:r.status});persistSession({access_token:j.access_token,refresh_token:j.refresh_token,user_id:j.user.id,expires_at:Math.floor(Date.now()/1000)+j.expires_in});}).finally(()=>refreshing=null);
+ const original=credentials;
+ if(!refreshing)refreshing=net.fetch(BASE+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:original.refresh_token}),signal:AbortSignal.timeout(15000)}).then(async r=>{
+  if(!r.ok){
+   if([400,401,403].includes(r.status))throw Object.assign(Error('Войдите в FastGo снова под той же учётной записью'),{status:401});
+   throw Object.assign(Error('Сервер входа временно недоступен. Повторите попытку позже.'),{status:r.status});
+  }
+  const j=await r.json();
+  if(credentials!==original||j.user?.id!==original.user_id)throw Object.assign(Error('Сессия изменилась. Повторите попытку.'),{status:401});
+  persistSession({access_token:j.access_token,refresh_token:j.refresh_token,user_id:j.user.id,expires_at:Math.floor(Date.now()/1000)+j.expires_in});
+ }).finally(()=>refreshing=null);
  await refreshing;
  }return credentials.access_token;}
-async function cloud(pathname,body){if(!net.isOnline()||!pathname.endsWith('fastgo-warehouse')&&Date.now()<nextProbe)throw Error('Нет связи. Работаем с локальной базой');try{const token=pathname.startsWith('/functions/')?await validToken():credentials?.access_token;const r=await net.fetch(BASE+pathname,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(25000)});const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||j.message||j.error_description||'Ошибка сервера'),{status:r.status});online=true;return j;}catch(e){if(transient(e)){online=false;nextProbe=Date.now()+15000;}throw e;}}
+async function cloud(pathname,body){if(!net.isOnline()||!pathname.startsWith('/auth/')&&!pathname.endsWith('fastgo-warehouse')&&Date.now()<nextProbe)throw Error('Нет связи. Работаем с локальной базой');try{const token=pathname.startsWith('/functions/')?await validToken():credentials?.access_token;const r=await net.fetch(BASE+pathname,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:JSON.stringify(body||{}),signal:AbortSignal.timeout(25000)});const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||j.message||j.error_description||'Ошибка сервера'),{status:r.status});if(pathname==='/auth/v1/token?grant_type=password')nextProbe=0;online=true;return j;}catch(e){if(transient(e)){online=false;nextProbe=Date.now()+15000;}throw e;}}
 const remote=async(action,params,expectedActor=actor)=>{if(actor!==expectedActor)throw Object.assign(Error('Учётная запись изменилась. Синхронизация остановлена.'),{status:401});const j=await cloud('/functions/v1/fastgo-workshop-api',{action,params});if(!j.data)throw Error('Сервер не подтвердил ответ');return j.data;};
 const remotePrint=async(action,params={})=>(await cloud('/functions/v1/fastgo-print-api',{action,params})).data;
 function wrapError(error){return {__desktopError:true,message:error.message,status:error.status||0};}
