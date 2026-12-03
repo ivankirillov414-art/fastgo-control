@@ -62,3 +62,28 @@ test('same-account login recovers five SQLite operations and preserves a conflic
   assert.equal(store.setting('printer'),'Fixture printer');
   assert.equal(store.setting('remote_print'),true);
 });
+
+for (const [read,status] of [['get',403],['catalog',400]]) {
+  test('acknowledged create stays done after '+read+' returns '+status, async t => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const actor = 'fixture';
+    const id = randomUUID();
+    store.localWrite(actor,'create',{kind:'repair',request_id:id,first_name:'Тест',last_name:'Тест',brand:'Fixture',model:'Fixture',phone:'+70000000000'});
+    const writes = [];
+    const sync = new Synchronizer(store,async (action,params) => {
+      if (action === 'create') {
+        writes.push(params.request_id);
+        return {id};
+      }
+      if (action === read) throw Object.assign(Error('Read rejected'),{status});
+      return {record:{id,kind:'repair',revision:1}};
+    });
+    await sync.run(actor);
+    assert.equal(store.db.prepare('SELECT status FROM outbox WHERE request_id=?').get(id).status,'done');
+    assert.deepEqual(store.pending(actor),[]);
+    assert.equal(sync.lastError,'Read rejected');
+    await sync.run(actor);
+    assert.deepEqual(writes,[id]);
+  });
+}

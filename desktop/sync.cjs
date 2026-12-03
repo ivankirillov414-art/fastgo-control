@@ -21,8 +21,14 @@ class Synchronizer{
     const response=await this.remote(op.action,payload,actor);this.online=true;
     if(op.action==='create'&&response.id!==op.record_id)throw Object.assign(Error('Сервер не сохранил постоянный идентификатор офлайн-карточки'),{status:409});
     this.store.transaction(()=>{this.store.mark(op.seq,'done');if(op.action==='upload'){const oldPath=JSON.parse(this.store.db.prepare('SELECT patch FROM outbox WHERE seq=?').get(op.seq).patch).paths[0];this.store.replacePath(actor,oldPath,response.path);}});
-    const data=await this.remote('get',{kind:op.kind,id:op.record_id},actor);this.store.remember(actor,op.kind,data.record);this.store.cacheResponse(actor,'get',{kind:op.kind,id:op.record_id},data);if(op.patch.parts){const c=await this.remote('catalog',{},actor);this.store.cacheResponse(actor,'catalog',{},c);}this.lastError='';this.changed({dataChanged:true});
-   }catch(e){if(e.status===401||transient(e)){this.online=false;this.lastError=e.message;break;}this.store.mark(op.seq,e.status===409?'conflict':'failed',{error:JSON.stringify({message:e.message})});this.changed({dataChanged:true});}
+   }catch(e){if(e.status===401||transient(e)){this.online=false;this.lastError=e.message;break;}this.store.mark(op.seq,e.status===409?'conflict':'failed',{error:JSON.stringify({message:e.message})});this.changed({dataChanged:true});continue;}
+   try{
+    const data=await this.remote('get',{kind:op.kind,id:op.record_id},actor);this.store.remember(actor,op.kind,data.record);this.store.cacheResponse(actor,'get',{kind:op.kind,id:op.record_id},data);if(op.patch.parts){const c=await this.remote('catalog',{},actor);this.store.cacheResponse(actor,'catalog',{},c);}this.lastError='';
+   }catch(e){
+    this.lastError=e.message;
+    if(e.status===401||transient(e)){this.online=false;this.changed({dataChanged:true});break;}
+   }
+   this.changed({dataChanged:true});
   }
  }finally{this.busy=false;}}
  warm(actor,options={}){if(this.warming)return this.warming;this.warming=this.pull(actor,options).finally(()=>{this.warming=null;});return this.warming;}
