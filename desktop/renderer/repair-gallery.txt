@@ -1,0 +1,16 @@
+ async function loadPhotos(){
+  const cover=$('rs-cover'),grid=$('rs-photo-grid');
+  if(!cover&&!grid)return;
+  // Keep the result tied to the DOM that requested it, including on tab changes within one route.
+  const current=()=>token===ctx.token&&(grid||cover).isConnected;
+  const paths=r.fault_photo_paths||[];
+  for(const [i,path] of (grid?paths:paths.slice(0,1)).entries()){
+   if(!current())return;
+   try{
+    const {url}=await api('signed_url',{kind:'repair',id:r.id,path});
+    if(!current())return;
+    if(i===0&&cover)cover.innerHTML=`<img alt="Фото ${esc(vehicle())}" src="${esc(url)}">`;
+    if(grid)grid.insertAdjacentHTML('beforeend',/\.(mp4|mov|webm)$/i.test(path)?`<video controls src="${esc(url)}"></video>`:`<a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}" alt="Фото техники"></a>`);
+   }catch{}
+  }
+ }

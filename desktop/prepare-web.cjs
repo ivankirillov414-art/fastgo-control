@@ -69,3 +69,13 @@ require('../warehouse-desktop/payment-editor-web.cjs')(out);
 
 // Desktop-only recovery; the hosted workshop has its own release channel.
 modify('workshop/app.js',s=>s.replace("$('retry').onclick=()=>{invalidateReads();render();};","$('retry').onclick=async event=>{\n   event.currentTarget.disabled=true;\n   if(page==='repairs'&&window.fastgoDesktop?.reconcileRepairs){\n    try{await window.fastgoDesktop.reconcileRepairs();}catch(error){toast(error.message);}\n   }\n   if(token===epoch){invalidateReads();render();}\n  };"));
+
+// Only the Windows bundle uses this release of the repair gallery.
+modify('workshop/repair-steps.js', source => {
+ const start = source.indexOf(' async function loadPhotos()');
+ const end = source.indexOf(' async function commit(', start);
+ const original = source.slice(start, end).replace(/\r\n/g, '\n');
+ const hash = require('node:crypto').createHash('sha256').update(original).digest('hex');
+ if (hash !== '67850f85ee5121b8ce661bf1148a5b881d5e06ba2d50a15aaa3a8ae6b7491167') throw Error('Review the upstream repair gallery before bundling');
+ return source.slice(0, start) + fs.readFileSync(path.join(__dirname, 'renderer/repair-gallery.txt'), 'utf8') + source.slice(end);
+});
