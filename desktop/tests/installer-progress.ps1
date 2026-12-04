@@ -1,4 +1,11 @@
 $ErrorActionPreference = 'Stop'
+
+# Exercise the prepared Windows renderer against synthetic photos before installing.
+python -m pip install playwright==1.56.0
+if ($LASTEXITCODE -ne 0) { throw 'Gallery test driver installation failed' }
+$env:CHROMIUM = Join-Path ${env:ProgramFiles(x86)} 'Microsoft/Edge/Application/msedge.exe'
+python "$PSScriptRoot/repair-photo-traffic.py"
+if ($LASTEXITCODE -ne 0) { throw 'Repair photo regression failed' }
 $version = (Get-Content "$PSScriptRoot/../package.json" | ConvertFrom-Json).version
 $installer = (Resolve-Path "$PSScriptRoot/../dist/FastGo-Setup-$version-Windows-x64.exe").Path
 $installDir = Join-Path $env:RUNNER_TEMP ('FastGo-install-test-' + [guid]::NewGuid().ToString('N'))
@@ -34,9 +41,9 @@ public static class FastGoInstallerUI {
 '@
 try {
  # Use the actual prior public installer on a disposable Windows runner.
- $previous = Join-Path $env:RUNNER_TEMP 'FastGo-Setup-1.0.75-Windows-x64.exe'
- Invoke-WebRequest 'https://github.com/ivankirillov414-art/fastgo-control/releases/download/fastgo-windows-v1.0.75/FastGo-Setup-1.0.75-Windows-x64.exe' -OutFile $previous
- $expected = [Convert]::ToHexString([Convert]::FromBase64String('7DUOofKvdp2S4+rMBonKQglZdgeGYb6isA//t77jGO75FusokqObtQq1Dv3AtM0jTWtFIAGXgaugePHbP5tvRw=='))
+ $previous = Join-Path $env:RUNNER_TEMP 'FastGo-Setup-1.0.76-Windows-x64.exe'
+ Invoke-WebRequest 'https://github.com/ivankirillov414-art/fastgo-control/releases/download/fastgo-windows-v1.0.76/FastGo-Setup-1.0.76-Windows-x64.exe' -OutFile $previous
+ $expected = [Convert]::ToHexString([Convert]::FromBase64String('dRSVuNZu+Fqy1WkvUW3zCSGqZg3iK/iVIRWBUlLQ9X2jFvqzi5bBn2RhN4JBnXOXOoNhuiUR1gFXCoXw7koSyQ=='))
  if ((Get-FileHash $previous -Algorithm SHA512).Hash -ne $expected) { throw 'Previous installer identity mismatch' }
  $proof = Join-Path $env:RUNNER_TEMP ('FastGo-profile-' + [guid]::NewGuid() + '.json')
  node "$PSScriptRoot/update-profile-fixture.cjs" seed $appData $proof
